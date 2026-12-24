@@ -38,6 +38,9 @@ func runGUI(cfg *Config, p appPaths) {
 		dataReady int32 // 0=后台加载中（update 只显示「正在加载…」），1=完成可搜索
 	)
 	runLogPath = p.RunLog // 包级：死链弹窗启动替代程序时记录次数用（见 evdeadpick.go）
+	// 后台数据回填提交到 UI 线程的闸门：首帧绘制完成、结果列表创建并套色后再放开。
+	// 避免字体计算与模型刷新排在显示窗口之前，拖慢搜索框出现。
+	uiBackfillGate := make(chan struct{})
 	// 捕获任何运行时 panic，以弹窗形式暴露，而不是「没反应」。
 	defer func() {
 		if r := recover(); r != nil {
@@ -57,6 +60,10 @@ func runGUI(cfg *Config, p appPaths) {
 	if err != nil {
 		fatal("初始化失败", "创建主窗口失败：%v", err)
 	}
+	// 自动聚焦推迟到首帧与后台回填之后由本程序显式执行：
+	// walk 默认在首次布局时聚焦首个可聚焦控件，会触发输入法初始化并阻塞
+	// 消息循环，使搜索框出现后长时间无法响应。这里关闭该自动路径。
+	mw.SetAutoFocusOnLayout(false)
 	updateWindowTitle(mw)
 	cfg.ApplyTo(mw)
 	// 子类化主窗口：接收窗口内热键（按键消息，仅窗口激活时生效）。
@@ -104,44 +111,14 @@ func runGUI(cfg *Config, p appPaths) {
 		}
 	}
 
-	tv, err = walk.NewTableView(mw)
+	// 结果列表的创建成本高（内部要创建 frozen/normal 两套 SysListView32 并读主题配色）。
+	// 先用轻量 Composite 占住可伸缩区域，首帧显示后再在其中创建 TableView。
+	tableHost, err := walk.NewComposite(mw)
 	if err != nil {
-		fatal("初始化失败",
-			"创建结果列表失败：%v\n\n这通常是因为缺少 manifest（未启用 comctl32 v6）。\n请使用 build.bat 重新编译，编译时会自动生成资源并嵌入程序。", err)
+		fatal("初始化失败", "创建结果列表容器失败：%v", err)
 	}
-	// 结果列表也接窗口内热键：列表聚焦（方向键浏览）时 Alt+1 等仍可用。
-	attachTvWndProc(tv)
-	// 列表容器同样加 WS_CLIPCHILDREN，避免擦背景画到内部 SysListView32 下面造成闪烁。
-	if tvStyle := win.GetWindowLong(tv.Handle(), win.GWL_STYLE); tvStyle != 0 {
-		win.SetWindowLong(tv.Handle(), win.GWL_STYLE, int32(tvStyle|win.WS_CLIPCHILDREN))
-	}
-	// 列：序号（最左，数字右对齐，宽度记忆）| 图标+名称 | 提示信息。
-	// 图标渲染到「名称」列：walk 的 ImageList 机制把图标画在固定列
-	// （walk.IconColumn，默认 0），这里设为 1 让图标跟名称列同格，
-	// 图标尺寸变化时列表仍自动跟随（ImageList 机制，无需自绘）。
-	walk.IconColumn = 1
-	colNo := walk.NewTableViewColumn()
-	colNo.SetTitle("#")               // 序号列（列头用 #）
-	colNo.SetAlignment(walk.AlignFar) // 数字右对齐（LVCFMT_RIGHT，列头生效；单元格自绘见 hover.go drawNoCell）
-	colNo.SetWidth(cfg.ColNo)
-	tv.Columns().Add(colNo)
-	colName := walk.NewTableViewColumn()
-	colName.SetTitle("名称")
-	colName.SetWidth(cfg.ColName)
-	tv.Columns().Add(colName)
-	colRemark := walk.NewTableViewColumn()
-	colRemark.SetTitle("提示信息")
-	colRemark.SetWidth(cfg.ColRemark)
-	tv.Columns().Add(colRemark)
-	// 「提示信息宽度跟随窗口」：开启时最后一列（提示信息）吃掉窗口剩余宽度。
-	// 滚动条方向设为仅纵向：StretchLastColumn 走精确物理像素分支（客户宽 −
-	// 其他列 − 纵向滚动条），且 walk 会在每条消息后压掉横向滚动条样式位，
-	// 恒无横向滚动条；该列的拖宽由 lvClickWndProc 的 HDN_BEGINTRACK 拦截。
-	if cfg.RemarkFollow {
-		tv.SetLastColumnStretched(true)
-		tv.SetScrollbarOrientation(walk.Vertical)
-	}
-	vlayout.SetStretchFactor(tv, 1)
+	vlayout.SetStretchFactor(tableHost, 1)
+	var colNo, colName, colRemark *walk.TableViewColumn
 
 	status, err = walk.NewLabel(mw)
 	if err != nil {
@@ -243,6 +220,7 @@ func runGUI(cfg *Config, p appPaths) {
 	var ensureIcons func()
 	var update func()
 	var updateStatus func()
+	var setupHover func()
 	// hover 已提升为包级（见 gui_state.go）：ensureIcons 完成回调要重绘列表
 	// （newHoverTip 仍在 SetVisible 后创建）。
 	// 仅Everything切换（赋值见 update 定义下方）：setEvForceMode 是幂等
@@ -277,14 +255,14 @@ func runGUI(cfg *Config, p appPaths) {
 					return
 				}
 				assignAll(imgs)
-			// 模型未变：只需重绘（Image 懒建 Bitmap 并进 ImageList），不必重建模型。
-			// 必须立即失效主列表，否则 ListView 会缓存旧的 IImage=-1，导致图标
-			// 解码完成后仍不显示，直到用户触发滚动/搜索等刷新事件。
-			invalidateResultList(tv)
-			if hover != nil {
-				hover.InvalidateList()
-			}
-			updateStatus()
+				// 模型未变：只需重绘（Image 懒建 Bitmap 并进 ImageList），不必重建模型。
+				// 必须立即失效主列表，否则 ListView 会缓存旧的 IImage=-1，导致图标
+				// 解码完成后仍不显示，直到用户触发滚动/搜索等刷新事件。
+				invalidateResultList(tv)
+				if hover != nil {
+					hover.InvalidateList()
+				}
+				updateStatus()
 			})
 		}()
 	}
@@ -337,6 +315,55 @@ func runGUI(cfg *Config, p appPaths) {
 			lastStatus = text
 			status.SetText(text)
 		}
+	}
+
+	// initResultTable 在首帧绘制后创建结果列表及列。此前仅由 tableHost 占位，
+	// 窗口与搜索框无需等待两套 SysListView32 初始化即可显示。
+	initResultTable := func() {
+		inner := walk.NewVBoxLayout()
+		inner.SetMargins(walk.Margins{})
+		inner.SetSpacing(0)
+		tableHost.SetLayout(inner)
+		var tableErr error
+		tv, tableErr = walk.NewTableView(tableHost)
+		if tableErr != nil {
+			fatal("初始化失败",
+				"创建结果列表失败：%v\n\n这通常是因为缺少 manifest（未启用 comctl32 v6）。\n请使用 build.bat 重新编译，编译时会自动生成资源并嵌入程序。", tableErr)
+		}
+		// 结果列表也接窗口内热键：列表聚焦（方向键浏览）时 Alt+1 等仍可用。
+		attachTvWndProc(tv)
+		// 列表容器同样加 WS_CLIPCHILDREN，避免擦背景画到内部 SysListView32 下面造成闪烁。
+		if tvStyle := win.GetWindowLong(tv.Handle(), win.GWL_STYLE); tvStyle != 0 {
+			win.SetWindowLong(tv.Handle(), win.GWL_STYLE, int32(tvStyle|win.WS_CLIPCHILDREN))
+		}
+		// 列：序号（最左，数字右对齐，宽度记忆）| 图标+名称 | 提示信息。
+		// 图标渲染到「名称」列：walk 的 ImageList 机制把图标画在固定列
+		// （walk.IconColumn，默认 0），这里设为 1 让图标跟名称列同格，
+		// 图标尺寸变化时列表仍自动跟随（ImageList 机制，无需自绘）。
+		walk.IconColumn = 1
+		colNo = walk.NewTableViewColumn()
+		colNo.SetTitle("#")               // 序号列（列头用 #）
+		colNo.SetAlignment(walk.AlignFar) // 数字右对齐（LVCFMT_RIGHT，列头生效；单元格自绘见 hover.go drawNoCell）
+		colNo.SetWidth(cfg.ColNo)
+		tv.Columns().Add(colNo)
+		colName = walk.NewTableViewColumn()
+		colName.SetTitle("名称")
+		colName.SetWidth(cfg.ColName)
+		tv.Columns().Add(colName)
+		colRemark = walk.NewTableViewColumn()
+		colRemark.SetTitle("提示信息")
+		colRemark.SetWidth(cfg.ColRemark)
+		tv.Columns().Add(colRemark)
+		// 「提示信息宽度跟随窗口」：开启时最后一列（提示信息）吃掉窗口剩余宽度。
+		// 滚动条方向设为仅纵向：StretchLastColumn 走精确物理像素分支（客户宽 −
+		// 其他列 − 纵向滚动条），且 walk 会在每条消息后压掉横向滚动条样式位，
+		// 恒无横向滚动条；该列的拖宽由 lvClickWndProc 的 HDN_BEGINTRACK 拦截。
+		if cfg.RemarkFollow {
+			tv.SetLastColumnStretched(true)
+			tv.SetScrollbarOrientation(walk.Vertical)
+		}
+		inner.SetStretchFactor(tv, 1)
+		tv.CurrentIndexChanged().Attach(updateStatus)
 	}
 
 	update = func() {
@@ -987,8 +1014,6 @@ func runGUI(cfg *Config, p appPaths) {
 		})
 	}
 
-	tv.CurrentIndexChanged().Attach(updateStatus)
-
 	// hideHoverForLaunch / tryDeadFix / launchRowFiles / launchRow 已拆分到
 	// gui_launch.go（经 uiDeps 取 filtered / update 等动态依赖）。
 
@@ -1314,15 +1339,17 @@ func runGUI(cfg *Config, p appPaths) {
 		applyEvTextColor(cfg.EvTextColor)
 		fontName := uiFontName()
 		if f, err := walk.NewFont(fontName, cfg.FontSize, 0); err == nil {
-			mw.SetFont(f)
-			tv.SetFont(f)
-			le.SetFont(f)
 			// 状态栏字号独立设置（设置页「状态栏字号」），默认 8pt 比主界面小、不抢眼。
+			// 先单独设置状态栏：它的字体对象非空后，主窗口的字号级联会跳过它，
+			// 避免先按主字号刷新一遍再按状态栏字号刷新。搜索框与列表不再单独
+			// SetFont——mw.SetFont 已级联到全部后代，重复设置只会重发 WM_SETFONT
+			// 并触发额外的列表重排。
 			if sf, serr := walk.NewFont(fontName, cfg.StatusFontSize, 0); serr == nil {
 				status.SetFont(sf)
 			} else {
 				status.SetFont(f)
 			}
+			mw.SetFont(f)
 		}
 		refreshHoverFont()
 
@@ -1536,6 +1563,8 @@ func runGUI(cfg *Config, p appPaths) {
 			b.Count = counts[runLogKey(b)]
 		}
 
+		// 数据可以先行算完，回填 UI 必须等首帧与结果列表就绪。
+		<-uiBackfillGate
 		mw.Synchronize(func() {
 			if mw.IsDisposed() {
 				return
@@ -1575,6 +1604,7 @@ func runGUI(cfg *Config, p appPaths) {
 		entries, perr := ParseIconTable(iconBytes, preButtons)
 		clMetrics := LoadMetrics(filepath.Dir(p.Icons))
 
+		<-uiBackfillGate
 		mw.Synchronize(func() {
 			if mw.IsDisposed() {
 				return
@@ -1626,115 +1656,120 @@ func runGUI(cfg *Config, p appPaths) {
 	// 窗口内热键无需注册：主窗口/搜索框/列表的窗口过程在按键消息里匹配
 	// （见 hotkey.go），仅窗口激活时生效，不占用其它程序的快捷键。
 
-	// 窗口已可见：现在做重型套色（RedrawWindow）和悬浮提示（CreateWindowEx），
-	// 不再阻塞首次绘制。用户体验：窗口秒出 → 瞬间套上主题色 → 悬浮随后就绪。
-	applyTheme(appWidgets{mw, le, tv, status}, cfg.DarkMode)
-	hover = newHoverTip(tv, tipTextFn)
-	hoverRef = hover // mwWndProc 失焦/失活事件用它立即收起气泡
-	if hover != nil {
-		hover.SetHoverRow(func(row int) {
-			if row < 0 || row >= len(filtered) {
-				return
-			}
-			hoverRow = row
-			// 只写有列的可见列表：对零列 frozen 列表写入会让 walk 把状态整表
-			// 拷回可见列表（整表重画），进出列表时就是那一下闪烁（见 hover.go）
-			for _, lv := range highlightListViews(hover.ListViews()) {
-				setListHighlight(lv, row)
-			}
-			lastStatus = "" // 直接改文本后让 updateStatus 强制重设，避免被去重逻辑吞掉
-			status.SetText(clampStatusText(matchText + " | " + statusTextFor(filtered[row])))
-		})
-		// 启动 / 右键菜单回调经 uiDepsNow() 惰性取依赖：不能用方法值直接传
-		// （会固化 filtered 快照，列表更新后仍引用旧集）。
-		attachListClick(hover.ListViews(),
-			func(row int) { uiDepsNow().launchRow(row) },
-			func(row, subitem int, lv win.HWND, pt win.POINT) {
-				uiDepsNow().onContext(row, subitem, lv, pt)
-			},
-			func(lv win.HWND, row, subitem int, px, py int32) string {
-				return uiDepsNow().onLinkAt(lv, row, subitem, px, py)
-			},
-			func(row int, files []string) {
-				uiDepsNow().launchRowFiles(row, files)
+	// 首帧前先做不依赖结果列表的主题设置（窗口标题栏、背景、搜索框、状态栏），
+	// 让窗口第一次呈现就是目标明暗外观。结果列表尚未创建，传 nil 跳过列表部分；
+	// 列表创建后再完整套色一次，避免默认白色列表闪现。
+	applyTheme(appWidgets{mw, le, nil, status}, cfg.DarkMode)
+	// 悬停气泡创建、消息钩子安装与轮询线程启动均推迟到首帧绘制之后，
+	// 不再占用搜索框首次出现前的时间。
+	setupHover = func() {
+		hover = newHoverTip(tv, tipTextFn)
+		hoverRef = hover // mwWndProc 失焦/失活事件用它立即收起气泡
+		if hover != nil {
+			hover.SetHoverRow(func(row int) {
+				if row < 0 || row >= len(filtered) {
+					return
+				}
+				hoverRow = row
+				// 只写有列的可见列表：对零列 frozen 列表写入会让 walk 把状态整表
+				// 拷回可见列表（整表重画），进出列表时就是那一下闪烁（见 hover.go）
+				for _, lv := range highlightListViews(hover.ListViews()) {
+					setListHighlight(lv, row)
+				}
+				lastStatus = "" // 直接改文本后让 updateStatus 强制重设，避免被去重逻辑吞掉
+				status.SetText(clampStatusText(matchText + " | " + statusTextFor(filtered[row])))
 			})
-		attachContainerDraw(tv, func(row int) *Button {
-			if row < 0 || row >= len(filtered) {
-				return nil
-			}
-			return filtered[row]
-		}, func(row int) bool {
-			if row < 0 || row >= len(filtered) {
-				return false
-			}
-			return filtered[row].Dead
-		}, func(row int) bool {
-			if row < 0 || row >= len(filtered) {
-				return false
-			}
-			// Everything 候补行（见 everything.go）：名称/提示信息两列用橙色区分。
-			return filtered[row].Ev
-		})
-	}
-
-	// 悬停轮询：气泡跟随鼠标移动。GetForegroundWindow 是线程安全的轻量调用，
-	// 直接在后台 goroutine 检查，按窗口激活状态分级调度：
-	//   - 窗口不在前台：失焦瞬间投递一次（让 Poll 隐藏气泡），此后 500ms 低频检查、零投递
-	//   - 前台激活：按屏幕刷新率无条件轮询（60Hz≈16ms，240Hz≈4ms），与原版行为一致
-	// 不做「光标静止降频」：缓慢移动鼠标时两次位置采样可能相同，会被误判为静止，
-	// 导致气泡跳帧式跟随（表现为卡顿）。
-	// 气泡同行内移动只 SetWindowPos（见 moveTip），高频下开销可忽略。
-	// 不子类化 ListView（会拖慢列表重绘导致高亮卡顿），
-	// 不用 TrackMouseEvent（气泡遮挡会触发 LEAVE 循环）。
-	if hover != nil {
-		atomic.StoreInt32(&pollIntervalMS, int32(hoverPollIntervalMS()))
-		mwHwnd := mw.Handle()
-		go func() {
-			defer func() { _ = recover() }() // 轮询循环异常不拖垮进程
-			poll := func() {
-				mw.Synchronize(func() {
-					defer func() { _ = recover() }()
-					if mw.IsDisposed() || atomic.LoadInt32(&stopped) != 0 {
-						return
-					}
-					hover.Poll(mwHwnd)
+			// 启动 / 右键菜单回调经 uiDepsNow() 惰性取依赖：不能用方法值直接传
+			// （会固化 filtered 快照，列表更新后仍引用旧集）。
+			attachListClick(hover.ListViews(),
+				func(row int) { uiDepsNow().launchRow(row) },
+				func(row, subitem int, lv win.HWND, pt win.POINT) {
+					uiDepsNow().onContext(row, subitem, lv, pt)
+				},
+				func(lv win.HWND, row, subitem int, px, py int32) string {
+					return uiDepsNow().onLinkAt(lv, row, subitem, px, py)
+				},
+				func(row int, files []string) {
+					uiDepsNow().launchRowFiles(row, files)
 				})
-			}
-			fast := time.Duration(atomic.LoadInt32(&pollIntervalMS)) * time.Millisecond
-			wasForeground := true
-			// 空闲跳帧：光标位置与列表内容版本（hoverListVer）都未变时跳过
-			// 本轮派发——位置没变则气泡无可跟随内容、高亮无需刷新，省去每帧
-			// 的 Synchronize 往返与命中测试（鼠标静止时省去 ~95% 的唤醒）。
-			// 列表内容/滚动变化会 +1 版本号：内容变了即使光标不动也必须重新
-			// 派发（重测行/刷新高亮），不会出现「打字或滚轮后高亮滞留」。
-			var lastPt win.POINT
-			var lastVer int32 = -1
-			haveLast := false
-			for atomic.LoadInt32(&stopped) == 0 {
-				if win.GetForegroundWindow() != mwHwnd {
-					// 失焦瞬间投递一次，Poll 内部会隐藏气泡；之后后台零投递
-					if wasForeground {
-						wasForeground = false
-						poll()
+			attachContainerDraw(tv, func(row int) *Button {
+				if row < 0 || row >= len(filtered) {
+					return nil
+				}
+				return filtered[row]
+			}, func(row int) bool {
+				if row < 0 || row >= len(filtered) {
+					return false
+				}
+				return filtered[row].Dead
+			}, func(row int) bool {
+				if row < 0 || row >= len(filtered) {
+					return false
+				}
+				// Everything 候补行（见 everything.go）：名称/提示信息两列用橙色区分。
+				return filtered[row].Ev
+			})
+		}
+
+		// 悬停轮询：气泡跟随鼠标移动。GetForegroundWindow 是线程安全的轻量调用，
+		// 直接在后台 goroutine 检查，按窗口激活状态分级调度：
+		//   - 窗口不在前台：失焦瞬间投递一次（让 Poll 隐藏气泡），此后 500ms 低频检查、零投递
+		//   - 前台激活：按屏幕刷新率无条件轮询（60Hz≈16ms，240Hz≈4ms），与原版行为一致
+		// 不做「光标静止降频」：缓慢移动鼠标时两次位置采样可能相同，会被误判为静止，
+		// 导致气泡跳帧式跟随（表现为卡顿）。
+		// 气泡同行内移动只 SetWindowPos（见 moveTip），高频下开销可忽略。
+		// 不子类化 ListView（会拖慢列表重绘导致高亮卡顿），
+		// 不用 TrackMouseEvent（气泡遮挡会触发 LEAVE 循环）。
+		if hover != nil {
+			atomic.StoreInt32(&pollIntervalMS, int32(hoverPollIntervalMS()))
+			mwHwnd := mw.Handle()
+			go func() {
+				defer func() { _ = recover() }() // 轮询循环异常不拖垮进程
+				poll := func() {
+					mw.Synchronize(func() {
+						defer func() { _ = recover() }()
+						if mw.IsDisposed() || atomic.LoadInt32(&stopped) != 0 {
+							return
+						}
+						hover.Poll(mwHwnd)
+					})
+				}
+				fast := time.Duration(atomic.LoadInt32(&pollIntervalMS)) * time.Millisecond
+				wasForeground := true
+				// 空闲跳帧：光标位置与列表内容版本（hoverListVer）都未变时跳过
+				// 本轮派发——位置没变则气泡无可跟随内容、高亮无需刷新，省去每帧
+				// 的 Synchronize 往返与命中测试（鼠标静止时省去 ~95% 的唤醒）。
+				// 列表内容/滚动变化会 +1 版本号：内容变了即使光标不动也必须重新
+				// 派发（重测行/刷新高亮），不会出现「打字或滚轮后高亮滞留」。
+				var lastPt win.POINT
+				var lastVer int32 = -1
+				haveLast := false
+				for atomic.LoadInt32(&stopped) == 0 {
+					if win.GetForegroundWindow() != mwHwnd {
+						// 失焦瞬间投递一次，Poll 内部会隐藏气泡；之后后台零投递
+						if wasForeground {
+							wasForeground = false
+							poll()
+						}
+						time.Sleep(500 * time.Millisecond)
+						continue
 					}
-					time.Sleep(500 * time.Millisecond)
-					continue
-				}
-				wasForeground = true
-				var pt win.POINT
-				if !win.GetCursorPos(&pt) {
-					pt = lastPt
-				}
-				ver := hoverListVer.Load()
-				if haveLast && pt == lastPt && ver == lastVer {
+					wasForeground = true
+					var pt win.POINT
+					if !win.GetCursorPos(&pt) {
+						pt = lastPt
+					}
+					ver := hoverListVer.Load()
+					if haveLast && pt == lastPt && ver == lastVer {
+						time.Sleep(fast)
+						continue
+					}
+					lastPt, lastVer, haveLast = pt, ver, true
 					time.Sleep(fast)
-					continue
+					poll()
 				}
-				lastPt, lastVer, haveLast = pt, ver, true
-				time.Sleep(fast)
-				poll()
-			}
-		}()
+			}()
+		}
 	}
 
 	// CLaunch 配置热重载：ReadDirectoryChangesW 监控 CLaunch.ini / ClIcons.bin
@@ -1839,37 +1874,40 @@ func runGUI(cfg *Config, p appPaths) {
 		})
 	}()
 
-	// 首帧强制同步绘制：消息循环未跑时 WM_PAINT 只在队列里排队，窗口虽已
-	// SetVisible 但画面不出现。这里直接同步画完整棵窗口树，让窗口在 Run()
-	// 之前就完整可见（主题已套、状态栏已显示「正在加载…」）。
-	// 清掉内层 ListView 的滚动条样式位（见 clearListViewScrollbars）：启动期
-	// 布局/套色阶段若有加回先清一次；Run 之后真正首帧前的最终兜底清位在
-	// 下方 Synchronize 闭包里（SetVisible 触发的落定布局之后、首帧绘制前）。
-	clearListViewScrollbars(tv)
-	// 首帧推迟到 Run() 之后的消息循环里执行：startup 期间 SetFont/SetModel 触发的
-	// 布局是异步的——walk 的 layout performer 把结果存入队列，要等 Run() 进入消息
-	// 循环、处理 WalkSync 消息调 RunSynchronized 时才 apply。因此窗口的【显示】也
-	// 一并推迟到这里：先 SetVisible(true)（布局已落定，首帧即最终位置，没有那一下
-	// 下沉），再 forcePaintTree 同步绘制首帧。
+	// 窗口显示推迟到 Run() 之后的消息循环：walk 的布局由消息循环中的
+	// RunSynchronized 应用，此时搜索行等轻量骨架已经落定。
+	// 显示并同步绘制骨架后，才创建结果列表、套用列表主题和初始化悬停；
+	// 这些工作都在搜索框已经呈现在屏幕上之后进行。
 	mw.Synchronize(func() {
 		if !mw.IsDisposed() {
 			mw.SetVisible(true)
-			// 首帧前再兜底清一次滚动条样式位：显示/落定布局阶段（SetVisible
-			// 同步触发的 WM_SHOWWINDOW/WM_SIZE 布局）会把 SysListView32 按内容
-			// 自评估增删的滚动条样式位加回来，空列表（未开 ShowAllOnEmpty）的
-			// 首帧会闪出横竖滚动条——清位必须晚于最后一步布局、早于首帧绘制。
-			clearListViewScrollbars(tv)
+			// 先把窗口骨架（搜索框、占位区域、状态栏）同步画到屏幕，
+			// 确保后续创建结果列表的耗时发生在窗口可见之后。
 			forcePaintTree(mw.Handle())
-		}
-	})
-	// 最后才聚焦搜索框：进程内首次聚焦会触发输入法（TSF/IME）初始化，
-	// 实测一次占用约 180ms。改为经 Synchronize 投递到消息循环执行：窗口
-	// 已绘制（forcePaintTree 经上一条 Synchronize 在 Run 后先完成），Run()
-	// 立即启动——IME 初始化期间消息循环照常运转，后台加载完成的回填与
-	// 键盘消息都不再被这 180ms 卡住。
-	mw.Synchronize(func() {
-		if !mw.IsDisposed() {
-			le.SetFocus()
+			initResultTable()
+			applyTheme(appWidgets{mw, le, tv, status}, cfg.DarkMode)
+			// 清掉内层 ListView 的滚动条样式位：空列表不应在首次绘制时闪出
+			// 横竖滚动条；此时列表已套色、尚未同步绘制最终画面。
+			clearListViewScrollbars(tv)
+			if setupHover != nil {
+				setupHover()
+			}
+			forcePaintTree(mw.Handle())
+			// 放开后台回填：此前的字体计算与模型刷新不会排在显示窗口之前。
+			close(uiBackfillGate)
+			// 首次聚焦会触发输入法（TSF/IME）初始化，同步占用约 170ms。
+			// 延后 1ms 投递，给已经算完的后台回填让出消息循环；窗口与搜索框
+			// 此时已完整可见。若后台尚未完成，则不等待它，按时聚焦搜索框。
+			time.AfterFunc(time.Millisecond, func() {
+				if mw.IsDisposed() || atomic.LoadInt32(&stopped) != 0 {
+					return
+				}
+				mw.Synchronize(func() {
+					if !mw.IsDisposed() {
+						le.SetFocus()
+					}
+				})
+			})
 		}
 	})
 

@@ -100,6 +100,15 @@ type FormBase struct {
 	isInRestoreState            bool
 	started                     bool
 	layoutScheduled             bool
+	autoFocusOnLayoutDisabled   bool
+}
+
+// SetAutoFocusOnLayout controls whether the first layout pass focuses the
+// first focusable descendant when no form has focus yet. Programs that manage
+// initial focus themselves (to avoid delaying startup with input-method
+// initialization) can disable this behavior for the main window.
+func (fb *FormBase) SetAutoFocusOnLayout(enabled bool) {
+	fb.autoFocusOnLayoutDisabled = !enabled
 }
 
 func (fb *FormBase) init(form Form) error {

@@ -62,33 +62,11 @@ func NewMainWindowWithCfg(cfg *MainWindowCfg) (*MainWindow, error) {
 		}
 	}()
 
+	// 启动优化：主窗口不创建默认菜单栏、工具栏与状态栏。
+	// 本程序自行构建搜索界面与状态标签，三者从不使用；默认构造却要创建
+	// 三套原生窗口并注册菜单与工具项，实测占用主窗口构造时间的大部分。
+	// 相关成员保持 nil，下方访问处均判空。
 	mw.SetPersistent(true)
-
-	var err error
-
-	if mw.menu, err = newMenuBar(mw); err != nil {
-		return nil, err
-	}
-	if !win.SetMenu(mw.hWnd, mw.menu.hMenu) {
-		return nil, lastError("SetMenu")
-	}
-
-	tb, err := NewToolBar(mw)
-	if err != nil {
-		return nil, err
-	}
-	mw.SetToolBar(tb)
-
-	if mw.statusBar, err = NewStatusBar(mw); err != nil {
-		return nil, err
-	}
-	mw.statusBar.parent = nil
-	mw.Children().Remove(mw.statusBar)
-	mw.statusBar.parent = mw
-	win.SetParent(mw.statusBar.hWnd, mw.hWnd)
-	mw.statusBar.visibleChangedPublisher.event.Attach(func() {
-		mw.SetBoundsPixels(mw.BoundsPixels())
-	})
 
 	succeeded = true
 
@@ -133,7 +111,7 @@ func (mw *MainWindow) ClientBoundsPixels() Rectangle {
 		bounds.Height -= tlbBounds.Height
 	}
 
-	if mw.statusBar.Visible() {
+	if mw.statusBar != nil && mw.statusBar.Visible() {
 		bounds.Height -= mw.statusBar.HeightPixels()
 	}
 
@@ -142,7 +120,9 @@ func (mw *MainWindow) ClientBoundsPixels() Rectangle {
 
 func (mw *MainWindow) SetVisible(visible bool) {
 	if visible {
-		win.DrawMenuBar(mw.hWnd)
+		if mw.menu != nil {
+			win.DrawMenuBar(mw.hWnd)
+		}
 
 		mw.clientComposite.RequestLayout()
 	}
@@ -237,13 +217,17 @@ func (mw *MainWindow) WndProc(hwnd win.HWND, msg uint32, wParam, lParam uintptr)
 			}
 		}
 
-		bounds := Rectangle{0, cb.Y + cb.Height, cb.Width, mw.statusBar.HeightPixels()}
-		if mw.statusBar.BoundsPixels() != bounds {
-			mw.statusBar.SetBoundsPixels(bounds)
+		if mw.statusBar != nil {
+			bounds := Rectangle{0, cb.Y + cb.Height, cb.Width, mw.statusBar.HeightPixels()}
+			if mw.statusBar.BoundsPixels() != bounds {
+				mw.statusBar.SetBoundsPixels(bounds)
+			}
 		}
 
 	case win.WM_INITMENUPOPUP:
-		mw.menu.updateItemsWithImageForWindow(mw)
+		if mw.menu != nil {
+			mw.menu.updateItemsWithImageForWindow(mw)
+		}
 	}
 
 	return mw.FormBase.WndProc(hwnd, msg, wParam, lParam)

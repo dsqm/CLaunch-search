@@ -2207,7 +2207,7 @@ func (wb *WindowBase) handleKeyDown(wParam, lParam uintptr) {
 					window = ancestor(w)
 				}
 
-				if m, ok := window.(menuer); ok && menuContainsAction(m.Menu(), action) {
+				if m, ok := window.(menuer); ok && m.Menu() != nil && menuContainsAction(m.Menu(), action) {
 					action.raiseTriggered()
 				}
 			}

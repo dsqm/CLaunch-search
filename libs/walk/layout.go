@@ -321,7 +321,7 @@ func applyLayoutResults(results []LayoutResult, stopwatch *stopwatch) error {
 				}
 
 				if form == nil {
-					if form = window.Form(); form != nil {
+					if form = window.Form(); form != nil && !form.AsFormBase().autoFocusOnLayoutDisabled {
 						defer func() {
 							hwndFocused := win.GetFocus()
 							hwndForm := win.GetAncestor(hwndFocused, win.GA_ROOT)
