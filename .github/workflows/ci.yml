@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - '**'
+    tags:
+      - 'v*'
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: 测试并构建开发版
+    if: ${{ github.event_name == 'pull_request' || !startsWith(github.ref, 'refs/tags/') }}
+    runs-on: windows-latest
+    steps:
+      - name: 检出完整历史和标签
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: 配置 Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: 运行测试
+        run: go test -mod=vendor -count=1 ./...
+
+      - name: 构建开发版
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\build.bat -Mode dev -NoPause
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: 上传开发版构建产物
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/CLaunch-search-*-win64.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: 发布带版本标签的正式版
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 检出完整历史和标签
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: 配置 Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: 运行测试
+        run: go test -mod=vendor -count=1 ./...
+
+      - name: 校验版本标签并构建正式版
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw "发布标签必须为 vMAJOR.MINOR.PATCH：$tag"
+          }
+          $tagCommit = (git rev-list -n 1 $tag).Trim()
+          $headCommit = (git rev-parse HEAD).Trim()
+          if ($tagCommit -ne $headCommit) {
+            throw "标签 $tag 指向 $tagCommit，与检出提交 $headCommit 不一致。"
+          }
+          .\build.bat -Mode release -NoPause
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: 准备发布产物、校验和与更新日志
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag.Substring(1)
+          $dist = Join-Path (Get-Location) 'dist'
+          New-Item -ItemType Directory -Path $dist -Force | Out-Null
+
+          $assetName = "CLaunch-search-$version-win64.zip"
+          $assetPath = Join-Path $dist $assetName
+          if (-not (Test-Path -LiteralPath $assetPath -PathType Leaf)) {
+            throw "未找到构建脚本生成的压缩包：$assetPath"
+          }
+
+          .\tools\gen-release-notes.ps1 -Tag $tag -Repo $env:GITHUB_REPOSITORY -OutFile 'dist\release-notes.md'
+
+          $hash = (Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText(
+            (Join-Path $dist 'SHA256SUMS.txt'),
+            ($hash + '  ' + $assetName + "`n"),
+            (New-Object Text.UTF8Encoding($false))
+          )
+
+          Get-ChildItem -LiteralPath $dist | Select-Object Name, Length
+
+      - name: 创建或更新 GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag.Substring(1)
+          $title = "CLaunch-search $tag"
+          $asset = "dist\CLaunch-search-$version-win64.zip"
+          $checksum = 'dist\SHA256SUMS.txt'
+          $notes = 'dist\release-notes.md'
+
+          $previousPreference = $ErrorActionPreference
+          $ErrorActionPreference = 'SilentlyContinue'
+          & gh release view $tag --repo $env:GH_REPO --json url *> $null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $previousPreference
+
+          if ($releaseExists) {
+            & gh release edit $tag --title $title --notes-file $notes --repo $env:GH_REPO
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & gh release upload $tag $asset $checksum --clobber --repo $env:GH_REPO
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            & gh release create $tag $asset $checksum --verify-tag --title $title --notes-file $notes --repo $env:GH_REPO
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

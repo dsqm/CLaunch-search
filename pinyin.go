@@ -1,12 +1,11 @@
 package main
 
 import (
-	"bufio"
-	"encoding/binary"
 	"os"
-	"sort"
 	"strings"
 	"unicode"
+
+	pinyintable "claunch-search/internal/pinyintable"
 )
 
 // pinyinCodes 是「汉字 -> 候选码列表」的映射：全拼 / 简拼 / 双拼都写在同一张表里。
@@ -19,8 +18,8 @@ var pinyinCodes map[rune][]string
 func pinyinTxtPath() string { return dataPath(filePinyinTxt) }
 func pinyinBinPath() string { return dataPath(filePinyinBin) }
 
-// pinyinBinMagic 是二进制表的 magic+版本，格式不兼容时整体重新编译。
-const pinyinBinMagic = "CLPY1\x00" // 6 字节
+// pinyinBinMagic 是二进制表的格式标识，与 pinyintable 保持同一常量。
+const pinyinBinMagic = pinyintable.Magic
 
 // maxPinyinCombos 限制单个连续汉字段的交叉组合数量，防止少数多音字多码汉字
 // 把搜索键撑到天大（单字码仍会写入，多字组合超限就放弃，仅个别长名受影响）。
@@ -41,163 +40,19 @@ func loadPinyinTable() {
 	pinyinCodes = map[rune][]string{}
 }
 
-// compilePinyinTable 读取文本表 txtPath，编译为 map[rune][]string 并写入 binPath。
-//
-// 文本表格式（每行）：<汉字>\t<码>，例如
-//
-//	行	hang
-//	行	xing
-//	行	xk
-//	行	hh
-//	行	x
-//	行	h
-//
-// 第一列必须是单个汉字；第二列必须全是 ANSI(ASCII) 字符，否则整行忽略。
-// 同一汉字可有多行（多音/全拼/简拼/双拼），按出现顺序去重收集。
+// compilePinyinTable 编译文本表并写入二进制表；格式与校验由 pinyintable 统一维护。
 func compilePinyinTable(txtPath, binPath string) (map[rune][]string, error) {
-	data, err := os.ReadFile(txtPath)
-	if err != nil {
-		return nil, err
-	}
-	// 去掉 UTF-8 BOM（若有）
-	data = stripBOM(data)
-
-	m := map[rune][]string{}
-	sc := bufio.NewScanner(strings.NewReader(string(data)))
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		line := strings.TrimRight(sc.Text(), "\r")
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) != 2 {
-			continue
-		}
-		hz := []rune(fields[0])
-		if len(hz) != 1 {
-			continue // 第一列必须是单个汉字
-		}
-		code := fields[1]
-		if !isASCII(code) {
-			continue // 第二列必须全是 ANSI(ASCII)
-		}
-		code = strings.ToLower(code)
-		r := hz[0]
-		dup := false
-		for _, c := range m[r] {
-			if c == code {
-				dup = true
-				break
-			}
-		}
-		if !dup {
-			m[r] = append(m[r], code)
-		}
-	}
-	if err := sc.Err(); err != nil {
-		return nil, err
-	}
-	// 写缓存失败不静默：调用方（rebuildPinyinKeys）会如实报错。否则用户
-	// 以为已重建，但下次启动 loadPinyinTable 只读 pinyin.bin，缺失即禁用。
-	if err := encodePinyinBin(binPath, m); err != nil {
-		return nil, err
-	}
-	return m, nil
+	return pinyintable.Compile(txtPath, binPath)
 }
 
-func stripBOM(data []byte) []byte {
-	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
-		return data[3:]
-	}
-	return data
-}
-
-func isASCII(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
-			return false
-		}
-	}
-	return true
-}
-
-// encodePinyinBin 把映射写成二进制：magic(6) + uint32 条数 + 每条：
-// uint32 rune + uint16 码数 + 每码：uint8 长度 + 字节。条目按 rune 升序，保证稳定。
+// encodePinyinBin 将映射按稳定格式写入二进制表。
 func encodePinyinBin(path string, m map[rune][]string) error {
-	runes := make([]rune, 0, len(m))
-	for r := range m {
-		runes = append(runes, r)
-	}
-	sort.Slice(runes, func(i, j int) bool { return runes[i] < runes[j] })
-
-	buf := make([]byte, 0, len(m)*8)
-	buf = append(buf, []byte(pinyinBinMagic)...)
-	var t [4]byte
-	binary.LittleEndian.PutUint32(t[:], uint32(len(runes)))
-	buf = append(buf, t[:]...)
-	for _, r := range runes {
-		binary.LittleEndian.PutUint32(t[:], uint32(r))
-		buf = append(buf, t[:]...)
-		codes := m[r]
-		if len(codes) > 0xFFFF {
-			codes = codes[:0xFFFF]
-		}
-		buf = append(buf, byte(len(codes)>>8), byte(len(codes)))
-		for _, c := range codes {
-			if len(c) > 0xFF {
-				c = c[:0xFF] // 截断超长码（拼音码不应发生）
-			}
-			buf = append(buf, byte(len(c)))
-			buf = append(buf, c...)
-		}
-	}
-	return os.WriteFile(path, buf, 0644)
+	return pinyintable.Encode(path, m)
 }
 
-// decodePinyinBin 解码二进制表；magic 不符或数据不完整返回 (nil,false)。
+// decodePinyinBin 解码二进制表；格式不符或数据损坏返回 (nil,false)。
 func decodePinyinBin(data []byte) (map[rune][]string, bool) {
-	ml := len(pinyinBinMagic)
-	if len(data) < ml+4 || string(data[:ml]) != pinyinBinMagic {
-		return nil, false
-	}
-	d := data[ml:]
-	count := int(binary.LittleEndian.Uint32(d[:4]))
-	d = d[4:]
-	// 上限校验：count 来自外部文件（可能被篡改/损坏），超大值会让
-	// make(map, count) 预分配巨量桶导致启动 OOM。count ≤ 0xFFFF 是读端
-	// 自定的防御上限（写端 encodePinyinBin 截断的是每条目的码数而非条目
-	// 总数），且每项至少 6 字节，count 不可能超过 len(d)/6；count == 0 是
-	// 合法的空表。
-	// 显式 count < 0：count 来自二进制数据（uint32 强转），负值说明文件
-	// 损坏/被篡改，直接放弃，避免负值绕过预分配上限检查。
-	if count < 0 || count > 0xFFFF || count > len(d)/6 {
-		return nil, false
-	}
-	m := make(map[rune][]string, count)
-	for i := 0; i < count; i++ {
-		if len(d) < 6 {
-			return nil, false
-		}
-		r := rune(binary.LittleEndian.Uint32(d[:4]))
-		n := int(d[4])<<8 | int(d[5])
-		d = d[6:]
-		codes := make([]string, 0, n)
-		for j := 0; j < n; j++ {
-			if len(d) < 1 {
-				return nil, false
-			}
-			l := int(d[0])
-			d = d[1:]
-			if len(d) < l {
-				return nil, false
-			}
-			codes = append(codes, string(d[:l]))
-			d = d[l:]
-		}
-		m[r] = codes
-	}
-	return m, true
+	return pinyintable.Decode(data)
 }
 
 // buildSearchKey 为按钮分别生成「名称」与「备注」的小写搜索串，以及各自的英文缩写，

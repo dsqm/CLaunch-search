@@ -4,63 +4,45 @@
     CLaunch-search 编译脚本。
 
 .DESCRIPTION
-    由 build.bat 调用，也可直接运行。交互方式：
-      回车 = 测试版（版本号 = 基准版本-dev.yyyyMMdd.HHmm，不回写 VERSION）
-      r    = 正式版（选择递增方式并二次确认，回写本地 VERSION）
-
-    基准版本只保存在本机 VERSION 文件（不入库，也不写入 winres.json）。
-    无论测试版还是正式版，版本号都在编译时注入：
-      - go-winres 生成资源对象时注入 FileVersion / ProductVersion
-      - go build 通过 -ldflags 注入 main.Version / main.BuildTime
-    生成的 rsrc_windows_amd64.syso 只是中间产物，编译结束后自动删除。
+    版本号由 Git 标签推导，构建过程不修改任何版本文件：
+      - release：当前提交必须干净，并且恰好带有一个 vMAJOR.MINOR.PATCH 标签；
+      - dev：当前提交是干净且带版本标签的提交时沿用标签版本；否则以最近可达的
+        版本标签为基准，下一个修订号加 -dev.<标签后提交数>.g<短哈希>。
+        没有可达版本标签时使用 0.0.0-dev.<提交总数>.g<短哈希>；工作区有改动时
+        追加 .dirty。
+    最终版本同时写入 Windows 文件资源与 main.Version。
 
 .PARAMETER Mode
-    ask（默认，交互询问）、dev（测试版）或 release（正式版）。
-
-.PARAMETER Bump
-    正式版递增方式：patch、minor、major 或 none。未指定时交互询问。
-
-.PARAMETER BaseVersion
-    指定本次使用的基准版本（MAJOR.MINOR.PATCH），优先于本地 VERSION 文件。
-    未指定且本地没有 VERSION 时从 0.0.0 开始。
-
-.PARAMETER Yes
-    正式版跳过最终确认。
+    dev（默认）构建开发版；release 构建正式版。
 
 .PARAMETER NoPause
-    结束或出错后不等待回车（适合脚本/CI 调用）。
+    结束或出错后不等待回车，供脚本与 CI 使用。
 
 .EXAMPLE
     .\build.bat
-    .\build.bat -Mode release -Bump patch -Yes -NoPause
-    .\build.bat -Mode dev -BaseVersion 1.2.3 -NoPause
+    .\build.bat -Mode dev -NoPause
+    .\build.bat -Mode release -NoPause
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('ask', 'dev', 'release')]
-    [string]$Mode = 'ask',
-
-    [ValidateSet('patch', 'minor', 'major', 'none')]
-    [string]$Bump,
-
-    [string]$BaseVersion,
-
-    [switch]$Yes,
+    [ValidateSet('dev', 'release')]
+    [string]$Mode = 'dev',
 
     [switch]$NoPause
 )
 
 $ErrorActionPreference = 'Stop'
 
-$BaseVersionSpecified = $PSBoundParameters.ContainsKey('BaseVersion')
-$BumpSpecified = $PSBoundParameters.ContainsKey('Bump')
-
 $Root = $PSScriptRoot
-$VersionFile = Join-Path $Root 'VERSION'
 $OutDir = Join-Path $Root 'bin'
 $OutExe = Join-Path $OutDir 'CLaunch-search.exe'
+$DistDir = Join-Path $Root 'dist'
+$PinyinSource = Join-Path $Root 'pinyin.txt'
+$SdkFetcher = Join-Path $Root 'fetch-everything3.ps1'
 $SysoFile = Join-Path $Root 'rsrc_windows_amd64.syso'
 $GoWinResModule = 'github.com/tc-hib/go-winres@v0.3.3'
+$VersionTagPattern = '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+$script:GitExe = $null
 
 function Wait-BeforeExit {
     if (-not $NoPause) {
@@ -73,46 +55,179 @@ function Wait-BeforeExit {
     }
 }
 
-function ConvertTo-VersionParts {
-    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text)
+function Invoke-Git {
+    param([Parameter(Mandatory = $true)][string[]]$Arguments)
 
-    $trimmed = $Text.Trim()
-    $match = [regex]::Match($trimmed, '^(\d+)\.(\d+)\.(\d+)$')
-    if (-not $match.Success) {
-        throw "VERSION 格式应为 MAJOR.MINOR.PATCH（三段数字），当前：$trimmed"
+    $output = & $script:GitExe -C $Root @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "Git 命令失败：git $($Arguments -join ' ')"
     }
-
-    $parts = New-Object 'int[]' 3
-    for ($i = 0; $i -lt 3; $i++) {
-        $value = 0
-        if (-not [int]::TryParse($match.Groups[$i + 1].Value, [ref]$value)) {
-            throw "VERSION 中的数字过大：$trimmed"
-        }
-        $parts[$i] = $value
-    }
-    return ,$parts
+    return @($output)
 }
 
-function Get-BumpedVersion {
+function Convert-TagToVersionInfo {
+    param([string]$Tag)
+
+    $text = $Tag.Trim()
+    if ($text -notmatch $VersionTagPattern) {
+        return $null
+    }
+    return [pscustomobject]@{
+        Tag   = $text
+        Major = [int]$Matches[1]
+        Minor = [int]$Matches[2]
+        Patch = [int]$Matches[3]
+    }
+}
+
+function Get-VersionTagInfo {
+    param([Parameter(Mandatory = $true)][string[]]$GitArguments)
+
+    $tags = @()
+    foreach ($line in @(Invoke-Git -Arguments $GitArguments)) {
+        $info = Convert-TagToVersionInfo -Tag ([string]$line)
+        if ($null -ne $info) {
+            $tags += $info
+        }
+    }
+    return @($tags)
+}
+
+function Get-VersionInfo {
+    $inside = @(Invoke-Git -Arguments @('rev-parse', '--is-inside-work-tree'))
+    if ($inside.Count -eq 0 -or ([string]$inside[0]).Trim() -ne 'true') {
+        throw '构建版本需要 Git 仓库及其标签；请在完整克隆的项目目录中运行构建脚本。'
+    }
+
+    $head = ([string](@(Invoke-Git -Arguments @('rev-parse', 'HEAD')))[0]).Trim()
+    $short = ([string](@(Invoke-Git -Arguments @('rev-parse', '--short=7', 'HEAD')))[0]).Trim()
+    $statusLines = @(Invoke-Git -Arguments @('status', '--porcelain', '--untracked-files=normal'))
+    $dirty = $statusLines.Count -gt 0
+
+    $headTags = @(Get-VersionTagInfo -GitArguments @('tag', '--list', 'v*', '--points-at', 'HEAD'))
+    $headTags = @($headTags | Sort-Object -Descending -Property Major, Minor, Patch)
+
+    $reachableTags = @(Get-VersionTagInfo -GitArguments @('tag', '--list', 'v*', '--merged', 'HEAD'))
+    $reachableTags = @($reachableTags | Sort-Object -Descending -Property Major, Minor, Patch)
+    $latestTag = $null
+    if ($reachableTags.Count -gt 0) {
+        $latestTag = $reachableTags[0]
+    }
+
+    $distance = 0
+    if ($null -ne $latestTag) {
+        $distance = [int](([string](@(Invoke-Git -Arguments @('rev-list', '--count', ($latestTag.Tag + '..HEAD'))))[0]).Trim())
+    }
+
+    if ($Mode -eq 'release') {
+        if ($headTags.Count -eq 0) {
+            throw '当前提交没有 vMAJOR.MINOR.PATCH 形式的版本标签，不能构建正式版。'
+        }
+        if ($headTags.Count -gt 1) {
+            throw ("当前提交带有多个版本标签（{0}），无法确定正式版本号。" -f (($headTags | ForEach-Object { $_.Tag }) -join '、'))
+        }
+        if ($dirty) {
+            throw '工作区存在未提交改动或未跟踪文件，不能构建正式版。'
+        }
+
+        $tagInfo = $headTags[0]
+        $finalVersion = '{0}.{1}.{2}' -f $tagInfo.Major, $tagInfo.Minor, $tagInfo.Patch
+        return [pscustomobject]@{
+            Head         = $head
+            Short        = $short
+            Dirty        = $dirty
+            LatestTag    = $latestTag
+            Distance     = $distance
+            FinalVersion = $finalVersion
+        }
+    }
+
+    $dirtySuffix = ''
+    if ($dirty) {
+        $dirtySuffix = '.dirty'
+    }
+
+    if ($null -eq $latestTag) {
+        $commitCount = [int](([string](@(Invoke-Git -Arguments @('rev-list', '--count', 'HEAD')))[0]).Trim())
+        $finalVersion = '0.0.0-dev.{0}.g{1}{2}' -f $commitCount, $short, $dirtySuffix
+    } elseif ($distance -eq 0 -and -not $dirty) {
+        $finalVersion = '{0}.{1}.{2}' -f $latestTag.Major, $latestTag.Minor, $latestTag.Patch
+    } else {
+        $finalVersion = '{0}.{1}.{2}-dev.{3}.g{4}{5}' -f $latestTag.Major, $latestTag.Minor, ($latestTag.Patch + 1), $distance, $short, $dirtySuffix
+    }
+
+    return [pscustomobject]@{
+        Head         = $head
+        Short        = $short
+        Dirty        = $dirty
+        LatestTag    = $latestTag
+        Distance     = $distance
+        FinalVersion = $finalVersion
+    }
+}
+
+function New-ReleasePackage {
     param(
-        [Parameter(Mandatory = $true)][int[]]$Parts,
-        [Parameter(Mandatory = $true)][string]$Kind
+        [Parameter(Mandatory = $true)][string]$Version,
+        [Parameter(Mandatory = $true)][string]$GoExe,
+        [Parameter(Mandatory = $true)][string]$SdkDll,
+        [Parameter(Mandatory = $true)][string]$SdkLicense
     )
 
-    $major = $Parts[0]
-    $minor = $Parts[1]
-    $patch = $Parts[2]
-    switch ($Kind) {
-        'patch' { return "$major.$minor.$($patch + 1)" }
-        'minor' { return "$major.$($minor + 1).0" }
-        'major' { return "$($major + 1).0.0" }
-        'none'  { return "$major.$minor.$patch" }
+    foreach ($required in @($OutExe, $PinyinSource, $SdkDll, $SdkLicense)) {
+        if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+            throw "打包缺少必要文件：$required"
+        }
     }
-    throw "不支持的递增方式：$Kind"
+
+    if (-not (Test-Path -LiteralPath $DistDir -PathType Container)) {
+        [void](New-Item -ItemType Directory -Path $DistDir -Force)
+    }
+    $zipName = "CLaunch-search-$Version-win64.zip"
+    $zipPath = Join-Path $DistDir $zipName
+    $stage = Join-Path $DistDir ('.stage-' + [Guid]::NewGuid().ToString('N'))
+    $dataStage = Join-Path $stage 'CLaunch-search'
+
+    try {
+        [void](New-Item -ItemType Directory -Path $dataStage -Force)
+        Copy-Item -LiteralPath $OutExe -Destination (Join-Path $stage 'CLaunch-search.exe')
+        Copy-Item -LiteralPath $SdkDll -Destination (Join-Path $dataStage 'Everything3_x64.dll')
+        Copy-Item -LiteralPath $SdkLicense -Destination (Join-Path $dataStage 'Everything3-LICENSE.txt')
+        Copy-Item -LiteralPath $PinyinSource -Destination (Join-Path $dataStage 'pinyin.txt')
+
+        $pinyinBin = Join-Path $dataStage 'pinyin.bin'
+        $genArgs = @('run', '-mod=vendor', './tools/genpinyin', '-input', $PinyinSource, '-output', $pinyinBin)
+        & $GoExe @genArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw '生成拼音索引失败。'
+        }
+        if (-not (Test-Path -LiteralPath $pinyinBin -PathType Leaf)) {
+            throw '拼音索引未生成。'
+        }
+
+        if (Test-Path -LiteralPath $zipPath) {
+            Remove-Item -LiteralPath $zipPath -Force
+        }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::CreateFromDirectory(
+            $stage,
+            $zipPath,
+            [IO.Compression.CompressionLevel]::Optimal,
+            $false
+        )
+    } finally {
+        if (Test-Path -LiteralPath $stage) {
+            Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    return [pscustomobject]@{
+        Name = $zipName
+        Path = $zipPath
+    }
 }
 
 function Invoke-CLaunchBuild {
-    $now = Get-Date
     $culture = [Globalization.CultureInfo]::InvariantCulture
 
     Write-Host ('=' * 48)
@@ -128,83 +243,34 @@ function Invoke-CLaunchBuild {
         throw 'go 命令无法正常运行。'
     }
 
-    # 基准版本只从本机读取：命令行参数优先，其次是未入库的本地 VERSION。
-    if ($BaseVersionSpecified) {
-        $baseText = $BaseVersion
-        $baseSource = '参数 -BaseVersion'
-    } elseif (Test-Path -LiteralPath $VersionFile -PathType Leaf) {
-        $baseText = [IO.File]::ReadAllText($VersionFile, [Text.Encoding]::UTF8)
-        $baseSource = '本地 VERSION（不入库）'
-    } else {
-        $baseText = '0.0.0'
-        $baseSource = '默认值（本地没有 VERSION）'
+    $gitCommand = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $gitCommand) {
+        throw '未找到 git 命令，请先安装 Git 并加入 PATH；版本号由 Git 标签推导。'
     }
-    [int[]]$baseParts = ConvertTo-VersionParts -Text $baseText
-    $baseVersion = '{0}.{1}.{2}' -f $baseParts[0], $baseParts[1], $baseParts[2]
+    $script:GitExe = $gitCommand.Source
+
+    $info = Get-VersionInfo
+    $finalVersion = $info.FinalVersion
+    $buildTime = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', $culture)
+
     Write-Host ''
-    Write-Host ("当前基准版本：{0}（来源：{1}）" -f $baseVersion, $baseSource)
-
-    $effectiveMode = $Mode
-    if ($effectiveMode -eq 'ask') {
-        $choice = Read-Host '回车=测试版  r=正式版'
-        if ($null -ne $choice -and $choice.Trim() -match '^[rR]$') {
-            $effectiveMode = 'release'
-        } else {
-            $effectiveMode = 'dev'
-        }
+    Write-Host ("构建模式：{0}" -f $Mode)
+    Write-Host ("Git HEAD：{0}{1}" -f $info.Short, $(if ($info.Dirty) { '（工作区有改动）' } else { '' }))
+    if ($null -ne $info.LatestTag) {
+        Write-Host ("最近可达版本标签：{0}（之后 {1} 个提交）" -f $info.LatestTag.Tag, $info.Distance)
+    } else {
+        Write-Host '最近可达版本标签：无'
     }
-
-    if ($effectiveMode -eq 'release') {
-        $bumpKind = $Bump
-        if (-not $BumpSpecified) {
-            Write-Host ''
-            Write-Host '正式版递增方式：'
-            Write-Host ("  [1] patch → {0}.{1}.{2}   (回车默认)" -f $baseParts[0], $baseParts[1], ($baseParts[2] + 1))
-            Write-Host ("  [2] minor → {0}.{1}.0" -f $baseParts[0], ($baseParts[1] + 1))
-            Write-Host ("  [3] major → {0}.0.0" -f ($baseParts[0] + 1))
-            Write-Host ("  [4] 不递增，用当前 {0}" -f $baseVersion)
-            $bumpChoice = Read-Host '选择'
-            if ([string]::IsNullOrWhiteSpace($bumpChoice)) {
-                $bumpChoice = '1'
-            }
-            switch ($bumpChoice.Trim().ToLowerInvariant()) {
-                '1' { $bumpKind = 'patch' }
-                'patch' { $bumpKind = 'patch' }
-                '2' { $bumpKind = 'minor' }
-                'minor' { $bumpKind = 'minor' }
-                '3' { $bumpKind = 'major' }
-                'major' { $bumpKind = 'major' }
-                '4' { $bumpKind = 'none' }
-                'none' { $bumpKind = 'none' }
-                default { throw "无效选择：$bumpChoice" }
-            }
-        }
-        $newVersion = Get-BumpedVersion -Parts $baseParts -Kind $bumpKind
-
-        if (-not $Yes) {
-            $confirm = Read-Host ("`n将 VERSION 改为 {0} 并编译正式版？(回车确认)" -f $newVersion)
-            if ($null -eq $confirm) {
-                $confirm = ''
-            }
-            $confirm = $confirm.Trim().ToLowerInvariant()
-            if ($confirm -ne '' -and $confirm -ne 'y' -and $confirm -ne 'yes') {
-                Write-Host '[取消] 已取消，未编译。'
-                return
-            }
-        }
-
-        # VERSION 是本地忽略文件，不入库；仅正式版递增后回写。
-        [IO.File]::WriteAllText($VersionFile, ($newVersion + "`n"), (New-Object System.Text.UTF8Encoding($false)))
-        Write-Host ("[VERSION] 已写回本地文件：{0}（该文件不入库）" -f $VersionFile)
-        $finalVersion = $newVersion
+    if ($Mode -eq 'release') {
         Write-Host ("[正式版] 版本号：{0}" -f $finalVersion)
     } else {
-        $datePart = $now.ToString('yyyyMMdd', $culture)
-        $hmPart = $now.ToString('HHmm', $culture)
-        $finalVersion = '{0}-dev.{1}.{2}' -f $baseVersion, $datePart, $hmPart
-        Write-Host ("[测试版] 版本号：{0}" -f $finalVersion)
+        Write-Host ("[开发版] 版本号：{0}" -f $finalVersion)
     }
-    $buildTime = $now.ToString('yyyy-MM-ddTHH:mm:ss', $culture)
+
+    $sdk = & $SdkFetcher
+    if ($null -eq $sdk -or -not (Test-Path -LiteralPath ([string]$sdk.DllPath) -PathType Leaf)) {
+        throw '未能取得 Everything SDK x64 DLL。'
+    }
 
     $ldflags = '-H windowsgui -s -w -X main.Version={0} -X main.BuildTime={1}' -f $finalVersion, $buildTime
     if (-not (Test-Path -LiteralPath $OutDir -PathType Container)) {
@@ -216,7 +282,7 @@ function Invoke-CLaunchBuild {
 
     try {
         Write-Host ''
-        Write-Host '[1/2] 生成资源 (manifest + 图标 + 版本信息) ...'
+        Write-Host '[1/3] 生成资源 (manifest + 图标 + 版本信息) ...'
         $winresArgs = @(
             'run', $GoWinResModule, 'make', '--arch', 'amd64',
             '--file-version', $finalVersion,
@@ -232,7 +298,7 @@ function Invoke-CLaunchBuild {
         Write-Host ("[资源] FileVersion / ProductVersion = {0}" -f $finalVersion)
 
         Write-Host ''
-        Write-Host ("[2/2] 编译 {0} (windowsgui, 用 vendor) ..." -f $OutExe)
+        Write-Host ("[2/3] 编译 {0} (windowsgui, 用 vendor) ..." -f $OutExe)
         $goBuildArgs = @('build', '-mod=vendor', '-ldflags', $ldflags, '-o', $OutExe, '.')
         & $goCommand.Source @goBuildArgs
         if ($LASTEXITCODE -ne 0) {
@@ -246,10 +312,16 @@ function Invoke-CLaunchBuild {
     }
 
     Write-Host ''
+    Write-Host '[3/3] 生成部署压缩包 (可执行文件、Everything SDK x64 与拼音表) ...'
+    $package = New-ReleasePackage -Version $finalVersion -GoExe $goCommand.Source -SdkDll ([string]$sdk.DllPath) -SdkLicense ([string]$sdk.LicensePath)
+    $zipInfo = Get-Item -LiteralPath $package.Path
+
+    Write-Host ''
     Write-Host ("完成！已生成 {0}" -f $OutExe)
+    Write-Host ("  压缩包：{0}（{1:N0} 字节）" -f $package.Path, $zipInfo.Length)
     Write-Host ("  版本号：{0}" -f $finalVersion)
-    Write-Host ("  构建时间：{0}" -f $buildTime)
-    Write-Host '  用法：把 bin\CLaunch-search.exe 放进 CLaunch.exe 所在目录双击运行。'
+    Write-Host ("  构建时间（UTC）：{0}" -f $buildTime)
+    Write-Host '  用法：将压缩包解压到 CLaunch.exe 所在目录后运行 CLaunch-search.exe。'
 }
 
 $exitCode = 0
