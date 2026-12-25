@@ -93,12 +93,12 @@ go test -mod=vendor -count=1 ./...
 GitHub Actions 工作流位于 `.github/workflows/ci.yml`，在 `windows-latest` 上运行：
 
 - **提交与拉取请求**：每次推送到分支及提交拉取请求时运行测试并构建开发版压缩包。开发版只作为 Actions 构建产物 `CLaunch-search-<版本>-win64.zip` 上传，保持压缩包原样、不二次压缩；不创建 Release，也不更新已有 Release。
-- **版本标签**：推送 `vMAJOR.MINOR.PATCH` 标签时校验标签与检出提交、运行测试并构建正式版；随后从 Git 历史生成发布说明，创建或更新 GitHub Release，附带同款的 `CLaunch-search-<版本>-win64.zip`、该 zip 的 `SHA256SUMS.txt` 和发布说明。
+- **版本标签**：推送 `vMAJOR.MINOR.PATCH` 标签时校验标签与检出提交、运行测试并构建正式版；随后从 Git 历史生成发布说明，创建或更新 GitHub Release，附带同款的 `CLaunch-search-<版本>-win64.zip` 和发布说明。
 - 推送不带 `v` 前缀或格式不规范的标签不会进入发布任务；格式为 `v*` 但不符合三段式版本号的标签会在发布任务中失败。
 
 ## 更新记录
 
-GitHub Release 的更新记录由 `tools\gen-release-notes.ps1` 在发布时直接从 Git 历史生成，不维护单独的更新日志文件。取上一个版本标签到当前版本标签之间的非合并提交，按 Conventional Commits 前缀归类为新增功能、修复、性能、文档、CI 等章节，附上两个标签的完整对比链接；仓库尚无上一个版本标签时列出当前版本可达的全部提交。发布说明同时包含压缩包下载表与安装步骤。
+GitHub Release 的更新记录由 `tools\gen-release-notes.ps1` 在发布时直接从 Git 历史生成，不维护单独的更新日志文件。取上一个版本标签到当前版本标签之间的非合并提交，按 Conventional Commits 前缀归类为新增功能、修复、性能、文档、CI 等章节，附上两个标签的完整对比链接；仓库尚无上一个版本标签时列出当前版本可达的全部提交。发布说明包含安装步骤、更新记录及相邻版本的完整对比链接，不再附加重复的压缩包下载表，也不生成或上传校验和文件。
 
 ## 项目结构
 
@@ -107,7 +107,7 @@ GitHub Release 的更新记录由 `tools\gen-release-notes.ps1` 在发布时直�
 | `build.bat`、`build.ps1` | 构建入口与 PowerShell 实现；编译程序、生成拼音索引并打包版本化 zip，`build.bat` 仅负责调用 PowerShell 脚本 |
 | `fetch-everything3.ps1`、`third_party\everything_sdk3\` | 下载、校验并缓存固定版本 Everything SDK x64 DLL；第三方目录保存官方 MIT 许可文本 |
 | `pinyin.txt`、`internal\pinyintable\`、`tools\genpinyin\` | 拼音源表、运行程序与打包工具共用的索引编解码实现、构建期生成工具 |
-| `tools\gen-release-notes.ps1` | 在发布时对比相邻版本标签的 Git 提交，生成 Release 下载、安装与更新记录 |
+| `tools\gen-release-notes.ps1` | 在发布时对比相邻版本标签的 Git 提交，生成 Release 安装与更新记录 |
 | `.github/workflows/ci.yml` | GitHub Actions 测试、开发版 zip 构建产物与版本标签发布流程 |
 | `main.go`、`gui*.go`、`wndproc.go`、`theme.go`、`hover.go`、`fixedno.go`、`icons.go` | 程序入口、主窗口、列表绘制、主题、悬停提示、固定序号与图标处理 |
 | `claunch.go`、`config.go`、`paths.go`、`watch.go`、`pinyin.go`、`search.go`、`history.go`、`runlog.go` | CLaunch 配置解析、程序设置与路径探测、拼音索引、搜索排序、历史与启动统计 |

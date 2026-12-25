@@ -81,7 +81,7 @@ jobs:
           .\build.bat -Mode release -NoPause
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: 准备发布产物、校验和与更新日志
+      - name: 准备发布产物与更新日志
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -98,13 +98,6 @@ jobs:
 
           .\tools\gen-release-notes.ps1 -Tag $tag -Repo $env:GITHUB_REPOSITORY -OutFile 'dist\release-notes.md'
 
-          $hash = (Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          [IO.File]::WriteAllText(
-            (Join-Path $dist 'SHA256SUMS.txt'),
-            ($hash + '  ' + $assetName + "`n"),
-            (New-Object Text.UTF8Encoding($false))
-          )
-
           Get-ChildItem -LiteralPath $dist | Select-Object Name, Length
 
       - name: 创建或更新 GitHub Release
@@ -117,7 +110,6 @@ jobs:
           $version = $tag.Substring(1)
           $title = "CLaunch-search $tag"
           $asset = "dist\CLaunch-search-$version-win64.zip"
-          $checksum = 'dist\SHA256SUMS.txt'
           $notes = 'dist\release-notes.md'
 
           $previousPreference = $ErrorActionPreference
@@ -129,9 +121,9 @@ jobs:
           if ($releaseExists) {
             & gh release edit $tag --title $title --notes-file $notes --repo $env:GH_REPO
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & gh release upload $tag $asset $checksum --clobber --repo $env:GH_REPO
+            & gh release upload $tag $asset --clobber --repo $env:GH_REPO
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            & gh release create $tag $asset $checksum --verify-tag --title $title --notes-file $notes --repo $env:GH_REPO
+            & gh release create $tag $asset --verify-tag --title $title --notes-file $notes --repo $env:GH_REPO
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

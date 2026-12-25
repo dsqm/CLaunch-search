@@ -1,4 +1,4 @@
-﻿# 从 Git 历史生成 GitHub Release 说明（下载、安装与更新记录）。
+﻿# 从 Git 历史生成 GitHub Release 说明（安装与更新记录）。
 #
 # 更新记录取上一个版本标签到本次标签之间的提交，按 Conventional Commits
 # 前缀分组。仓库没有上一个版本标签时列出本次标签可达的全部提交。
@@ -91,14 +91,7 @@ try {
         $buckets[$type].Add($text)
     }
 
-    $version = $Tag.Substring(1)
     $sb = New-Object System.Text.StringBuilder
-    [void]$sb.AppendLine('## 下载')
-    [void]$sb.AppendLine('')
-    [void]$sb.AppendLine('| 包 | 内容 |')
-    [void]$sb.AppendLine('| --- | --- |')
-    [void]$sb.AppendLine("| ``CLaunch-search-$version-win64.zip`` | ``CLaunch-search.exe`` + ``CLaunch-search\`` 数据目录，内含 Everything SDK 3.0.1.12 x64、拼音源表与索引 |")
-    [void]$sb.AppendLine('')
     [void]$sb.AppendLine('## 安装')
     [void]$sb.AppendLine('')
     [void]$sb.AppendLine('- 解压到 `CLaunch.exe` 所在目录，确认 `CLaunch-search.exe` 与 `CLaunch.exe` 同级后运行。')
