@@ -11,11 +11,19 @@ import (
 const (
 	aboutGitHubLabel = "GitHub："
 	aboutGitHubURL   = "https://github.com/dsqm/CLaunch-search"
+	projectLicense   = "GPL-3.0-or-later"
+	aboutLicenseText = "开源许可：" + projectLicense
+	icons8URL        = "https://icons8.com"
 )
 
 // aboutGitHubLinkMarkup 返回关于页的 GitHub 链接标记，仅地址作为超链接文本。
 func aboutGitHubLinkMarkup() string {
 	return `<a href="` + aboutGitHubURL + `">` + aboutGitHubURL + `</a>`
+}
+
+// icons8AttributionMarkup 返回 Icons8 图标署名链接，供用户查阅素材来源。
+func icons8AttributionMarkup() string {
+	return `<a href="` + icons8URL + `">Icons by icons8.com</a>`
 }
 
 // buildAbout 构建「关于」页（懒加载：首次切到该页时调用）。
@@ -91,7 +99,21 @@ func (sd *settingsDialog) buildAbout() {
 		}
 	})
 
+	lAboutLicense, _ := walk.NewLabel(pageAbout)
+	lAboutLicense.SetText(aboutLicenseText)
+	sd.dlgLabels = append(sd.dlgLabels, lAboutLicense)
+
 	_, _ = walk.NewVSpacer(pageAbout)
+
+	// 免费版 Icons8 图标须在界面保留署名与可点击的来源链接
+	lAboutIcons8, _ := walk.NewLinkLabel(pageAbout)
+	_ = lAboutIcons8.SetText(icons8AttributionMarkup())
+	lAboutIcons8.LinkActivated().Attach(func(link *walk.LinkLabelLink) {
+		if link == nil || link.URL() != icons8URL {
+			return
+		}
+		openURL(icons8URL)
+	})
 }
 
 // buildHelp 构建「说明」页（懒加载：首次切到该页时调用）。

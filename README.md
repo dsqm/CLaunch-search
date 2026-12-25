@@ -69,6 +69,8 @@ CLaunch-search.exe [-ini <CLaunch.ini 路径>] [-icons <ClIcons.bin 路径>] [-d
 
 ```text
 CLaunch-search.exe
+LICENSE                        项目许可证全文（GPL-3.0-or-later）
+THIRD_PARTY_NOTICES.txt        第三方组件版权与许可声明
 CLaunch-search\
 ├─ Everything3_x64.dll        Everything SDK 3.0.1.12 x64（官方签名版本）
 ├─ Everything3-LICENSE.txt    Everything SDK 的 MIT 许可文本
@@ -76,7 +78,7 @@ CLaunch-search\
 └─ pinyin.bin                 构建时从 pinyin.txt 生成的二进制索引
 ```
 
-压缩包不包含用户配置 `CLaunch-search.ini`、启动统计 `RunLog.ini` 或其他运行数据。仅有 Windows x64 版本，不附带 32 位 DLL。
+压缩包不包含用户配置 `CLaunch-search.ini`、启动统计 `RunLog.ini` 或其他运行数据。仅有 Windows x64 版本，不附带 32 位 DLL。`THIRD_PARTY_NOTICES.txt` 在构建时由仓库内的第三方许可原文汇总生成，随压缩包一同分发。
 
 `fetch-everything3.ps1` 从 `voidtools/everything_sdk3` 官方 Release 获取固定版本 `3.0.1.12` 的发布包，校验 SHA-256 后只提取 x64 DLL，并再次校验 DLL；结果缓存在 `.cache\everything-sdk3`，首次需要联网，之后可离线复用。官方仓库的完整 SDK 包含其他架构，本项目只使用 `Everything3_x64.dll`，第三方许可见 `third_party\everything_sdk3\LICENSE`。
 
@@ -100,10 +102,17 @@ GitHub Actions 工作流位于 `.github/workflows/ci.yml`，在 `windows-latest`
 
 GitHub Release 的更新记录由 `tools\gen-release-notes.ps1` 在发布时直接从 Git 历史生成，不维护单独的更新日志文件。取上一个版本标签到当前版本标签之间的非合并提交，按 Conventional Commits 前缀归类为新增功能、修复、性能、文档、CI 等章节，附上两个标签的完整对比链接；仓库尚无上一个版本标签时列出当前版本可达的全部提交。发布说明包含安装步骤、更新记录及相邻版本的完整对比链接，不再附加重复的压缩包下载表，也不生成或上传校验和文件。
 
+## 许可证
+
+Copyright (C) 2026 dsqm。
+
+本项目采用 [GPL-3.0-or-later](LICENSE) 许可证。
+
 ## 项目结构
 
 | 路径 | 说明 |
 | --- | --- |
+| `LICENSE`、`third_party\go\` | GPL-3.0-or-later 项目许可证；Go 运行时与标准库的许可及专利授权文本 |
 | `build.bat`、`build.ps1` | 构建入口与 PowerShell 实现；编译程序、生成拼音索引并打包版本化 zip，`build.bat` 仅负责调用 PowerShell 脚本 |
 | `fetch-everything3.ps1`、`third_party\everything_sdk3\` | 下载、校验并缓存固定版本 Everything SDK x64 DLL；第三方目录保存官方 MIT 许可文本 |
 | `pinyin.txt`、`internal\pinyintable\`、`tools\genpinyin\` | 拼音源表、运行程序与打包工具共用的索引编解码实现、构建期生成工具 |
@@ -122,4 +131,4 @@ GitHub Release 的更新记录由 `tools\gen-release-notes.ps1` 在发布时直�
 
 ## 第三方组件
 
-项目使用 Go 标准库、`golang.org/x/sys`、`golang.org/x/image` 以及内置的 Walk 界面库等第三方组件，相关版权与许可声明保留在对应目录中。Everything SDK 来自 [`voidtools/everything_sdk3`](https://github.com/voidtools/everything_sdk3) 的官方 `3.0.1.12` 发布包，采用 MIT 许可；其 x64 DLL 由构建脚本按固定来源与校验值获取，仓库保存许可文本并随 zip 附带。界面素材等第三方内容的许可信息见相应目录内的许可文件；程序「关于」页提供 [CLaunch-search 的 GitHub 仓库](https://github.com/dsqm/CLaunch-search)链接与捐赠支持入口。
+项目使用 Go 标准库、`golang.org/x/sys`、`golang.org/x/image` 以及内置的 Walk 界面库等第三方组件，相关版权与许可声明保留在对应目录中。Everything SDK 来自 [`voidtools/everything_sdk3`](https://github.com/voidtools/everything_sdk3) 的官方 `3.0.1.12` 发布包，采用 MIT 许可；其 x64 DLL 由构建脚本按固定来源与校验值获取，仓库保存许可文本并随 zip 附带。界面素材等第三方内容的许可信息见相应目录内的许可文件；程序「关于」页保留 [Icons by icons8.com](https://icons8.com) 署名，并提供 [CLaunch-search 的 GitHub 仓库](https://github.com/dsqm/CLaunch-search)链接与捐赠支持入口。

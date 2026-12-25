@@ -174,9 +174,27 @@ function New-ReleasePackage {
         [Parameter(Mandatory = $true)][string]$SdkLicense
     )
 
-    foreach ($required in @($OutExe, $PinyinSource, $SdkDll, $SdkLicense)) {
+    $noticeSections = @(
+        @{ Name = 'Walk (libs/walk)'; Files = @('libs\walk\LICENSE', 'libs\walk\AUTHORS') },
+        @{ Name = 'win (libs/win)'; Files = @('libs\win\LICENSE', 'libs\win\AUTHORS') },
+        @{ Name = 'govaluate.v3 (libs/govaluate.v3)'; Files = @('libs\govaluate.v3\LICENSE') },
+        @{ Name = 'golang.org/x/sys (vendor/golang.org/x/sys)'; Files = @('vendor\golang.org\x\sys\LICENSE', 'vendor\golang.org\x\sys\PATENTS') },
+        @{ Name = 'golang.org/x/image (vendor/golang.org/x/image)'; Files = @('vendor\golang.org\x\image\LICENSE', 'vendor\golang.org\x\image\PATENTS') },
+        @{ Name = 'Go runtime and standard library'; Files = @('third_party\go\LICENSE', 'third_party\go\PATENTS') },
+        @{ Name = 'Everything SDK 3.0.1.12 (third_party/everything_sdk3)'; Files = @('third_party\everything_sdk3\LICENSE') }
+    )
+
+    foreach ($required in @($OutExe, $PinyinSource, $SdkDll, $SdkLicense, (Join-Path $Root 'LICENSE'))) {
         if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
             throw "打包缺少必要文件：$required"
+        }
+    }
+    foreach ($section in $noticeSections) {
+        foreach ($relative in $section.Files) {
+            $source = Join-Path $Root $relative
+            if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+                throw "打包缺少第三方许可声明源文件：$source"
+            }
         }
     }
 
@@ -194,6 +212,32 @@ function New-ReleasePackage {
         Copy-Item -LiteralPath $SdkDll -Destination (Join-Path $dataStage 'Everything3_x64.dll')
         Copy-Item -LiteralPath $SdkLicense -Destination (Join-Path $dataStage 'Everything3-LICENSE.txt')
         Copy-Item -LiteralPath $PinyinSource -Destination (Join-Path $dataStage 'pinyin.txt')
+        Copy-Item -LiteralPath (Join-Path $Root 'LICENSE') -Destination (Join-Path $stage 'LICENSE')
+
+        $noticeBuilder = New-Object System.Text.StringBuilder
+        [void]$noticeBuilder.AppendLine('CLaunch-search')
+        [void]$noticeBuilder.AppendLine('Copyright (C) 2026 dsqm')
+        [void]$noticeBuilder.AppendLine('Licensed under the GNU General Public License, version 3 or later (GPL-3.0-or-later).')
+        [void]$noticeBuilder.AppendLine('The full license text is provided in LICENSE alongside this file.')
+        [void]$noticeBuilder.AppendLine('')
+        [void]$noticeBuilder.AppendLine('This file contains the copyright and license notices for third-party components distributed with the program.')
+        foreach ($section in $noticeSections) {
+            [void]$noticeBuilder.AppendLine('')
+            [void]$noticeBuilder.AppendLine(('=' * 72))
+            [void]$noticeBuilder.AppendLine($section.Name)
+            [void]$noticeBuilder.AppendLine(('=' * 72))
+            foreach ($relative in $section.Files) {
+                $content = [IO.File]::ReadAllText((Join-Path $Root $relative), (New-Object System.Text.UTF8Encoding($false)))
+                [void]$noticeBuilder.AppendLine('')
+                [void]$noticeBuilder.AppendLine(('--- {0} ---' -f $relative))
+                [void]$noticeBuilder.AppendLine($content.TrimEnd())
+            }
+        }
+        [IO.File]::WriteAllText(
+            (Join-Path $stage 'THIRD_PARTY_NOTICES.txt'),
+            $noticeBuilder.ToString(),
+            (New-Object System.Text.UTF8Encoding($false))
+        )
 
         $pinyinBin = Join-Path $dataStage 'pinyin.bin'
         $genArgs = @('run', '-mod=vendor', './tools/genpinyin', '-input', $PinyinSource, '-output', $pinyinBin)
