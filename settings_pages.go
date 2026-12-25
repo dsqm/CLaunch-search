@@ -8,6 +8,16 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+const (
+	aboutGitHubLabel = "GitHub："
+	aboutGitHubURL   = "https://github.com/dsqm/CLaunch-search"
+)
+
+// aboutGitHubLinkMarkup 返回关于页的 GitHub 链接标记，仅地址作为超链接文本。
+func aboutGitHubLinkMarkup() string {
+	return `<a href="` + aboutGitHubURL + `">` + aboutGitHubURL + `</a>`
+}
+
 // buildAbout 构建「关于」页（懒加载：首次切到该页时调用）。
 func (sd *settingsDialog) buildAbout() {
 	pageAbout := sd.pageAbout
@@ -39,14 +49,30 @@ func (sd *settingsDialog) buildAbout() {
 	lAboutDesc.SetText("CLaunch 快速启动器的搜索扩展工具")
 	sd.dlgLabels = append(sd.dlgLabels, lAboutDesc)
 
-	// 作者与捐赠：紧跟描述下方，最显眼
-	lAboutAuthor, _ := walk.NewLabel(pageAbout)
-	lAboutAuthor.SetText("作者：mono、铁圈")
-	sd.dlgLabels = append(sd.dlgLabels, lAboutAuthor)
+	// GitHub 仓库链接：前缀为普通文字，仅地址使用超链接样式
+	githubRow, _ := walk.NewComposite(pageAbout)
+	githubLayout := walk.NewHBoxLayout()
+	githubLayout.SetMargins(walk.Margins{})
+	githubLayout.SetSpacing(0)
+	githubRow.SetLayout(githubLayout)
 
+	lAboutGitHubLabel, _ := walk.NewLabel(githubRow)
+	lAboutGitHubLabel.SetText(aboutGitHubLabel)
+	sd.dlgLabels = append(sd.dlgLabels, lAboutGitHubLabel)
+
+	lAboutGitHub, _ := walk.NewLinkLabel(githubRow)
+	_ = lAboutGitHub.SetText(aboutGitHubLinkMarkup())
+	lAboutGitHub.LinkActivated().Attach(func(link *walk.LinkLabelLink) {
+		if link == nil || link.URL() != aboutGitHubURL {
+			return
+		}
+		openURL(aboutGitHubURL)
+	})
+	_, _ = walk.NewHSpacer(githubRow)
+
+	// 捐赠入口紧跟 GitHub 链接，保持醒目的字号与点击区域
 	lAboutDonate, _ := walk.NewLinkLabel(pageAbout)
 	lAboutDonate.SetText(`<a href="https://docs.qq.com/aio/DRWtMY3FQS0ZHRGRG">捐赠支持</a>`)
-	// 放大字号并加粗，让捐赠链接更醒目、点击区域更大
 	if f, err := walk.NewFont("Microsoft YaHei UI", 13, walk.FontBold); err == nil {
 		lAboutDonate.SetFont(f)
 	}
@@ -65,16 +91,7 @@ func (sd *settingsDialog) buildAbout() {
 		}
 	})
 
-	// 弹性垂直间隔把署名推到页面底部
 	_, _ = walk.NewVSpacer(pageAbout)
-
-	lAboutIcons, _ := walk.NewLabel(pageAbout)
-	lAboutIcons.SetText("Icons by icons8.com")
-	sd.dlgLabels = append(sd.dlgLabels, lAboutIcons)
-
-	lAboutWalk, _ := walk.NewLabel(pageAbout)
-	lAboutWalk.SetText("UI 框架：claunch-search/libs/walk（BSD-3-Clause）")
-	sd.dlgLabels = append(sd.dlgLabels, lAboutWalk)
 }
 
 // buildHelp 构建「说明」页（懒加载：首次切到该页时调用）。

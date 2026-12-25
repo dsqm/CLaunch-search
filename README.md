@@ -122,4 +122,4 @@ GitHub Release 的更新记录由 `tools\gen-release-notes.ps1` 在发布时直�
 
 ## 第三方组件
 
-项目使用 Go 标准库、`golang.org/x/sys`、`golang.org/x/image` 以及内置的 Walk 界面库等第三方组件，相关版权与许可声明保留在对应目录中。Everything SDK 来自 [`voidtools/everything_sdk3`](https://github.com/voidtools/everything_sdk3) 的官方 `3.0.1.12` 发布包，采用 MIT 许可；其 x64 DLL 由构建脚本按固定来源与校验值获取，仓库保存许可文本并随 zip 附带。界面素材等第三方内容的署名见程序「关于」页及相应目录内的许可文件。
+项目使用 Go 标准库、`golang.org/x/sys`、`golang.org/x/image` 以及内置的 Walk 界面库等第三方组件，相关版权与许可声明保留在对应目录中。Everything SDK 来自 [`voidtools/everything_sdk3`](https://github.com/voidtools/everything_sdk3) 的官方 `3.0.1.12` 发布包，采用 MIT 许可；其 x64 DLL 由构建脚本按固定来源与校验值获取，仓库保存许可文本并随 zip 附带。界面素材等第三方内容的许可信息见相应目录内的许可文件；程序「关于」页提供 [CLaunch-search 的 GitHub 仓库](https://github.com/dsqm/CLaunch-search)链接与捐赠支持入口。
